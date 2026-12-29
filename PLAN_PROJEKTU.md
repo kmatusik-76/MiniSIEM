@@ -5,13 +5,13 @@ Podstawa: `miniSIEM_specyfikacja.md`, komentarze `TODO` w `starter/` oraz wykła
 
 **Osoba A pracuje 5 dni (dni 1–5). Osoba B pracuje 3 dni i zaczyna w dniu 3.**
 
-| Dzień | Osoba A: backend | Osoba B: frontend | Na koniec dnia działa |
+| Dzień | Osoba A: backend | Osoba B: frontend i logi Windows | Na koniec dnia działa |
 |---|---|---|---|
 | **1** | baza, role, Rejestr IP | – | API z rolami 401/403 i CRUD IP (Swagger) |
 | **2** | telemetria, Parquet, parser Linuksa | – | metryki z Windows i Linuxa (Swagger) |
-| **3** | pobieranie logów z obu maszyn | start, Rejestr IP i metryki w UI | logi w Parquet, UI podłączone do API |
-| **4** | wykrywanie ataków, alerty | tabela alertów, KPI, okno logu | trzy ataki widoczne w UI |
-| **5** | README, przegląd backendu | motywy i wygląd | całość gotowa do oddania |
+| **3** | logi z Linuxa, potok pobierania | start, logi z Windows, Rejestr IP w UI | logi z obu maszyn w Parquet, Rejestr IP w UI |
+| **4** | wykrywanie ataków, alerty | metryki w UI, tabela alertów, KPI, okno logu | trzy ataki widoczne w UI |
+| **5** | połowa README, przegląd backendu | motywy i wygląd, połowa README | całość gotowa do oddania |
 
 ---
 
@@ -24,10 +24,10 @@ Podstawa: `miniSIEM_specyfikacja.md`, komentarze `TODO` w `starter/` oraz wykła
 | `backend/app/models/siem.py` | `frontend/index.html` |
 | `backend/app/schemas/siem.py` | `frontend/js/api.js` |
 | `backend/app/routers/siem.py` | `frontend/js/app.js` |
-| `backend/app/services/log_collector.py` | `frontend/style.css` |
-| `backend/app/services/log_analyzer.py` | |
+| `backend/app/services/log_collector.py` (bez Windows 4625) | `frontend/style.css` |
+| `backend/app/services/log_analyzer.py` | `log_collector.py`: tylko `build_windows_4625_ps_query` i `parse_windows_json_output` |
 
-A robi cały backend, B cały frontend, więc nie wchodzicie sobie w pliki. Na obronie każdy odpowiada z całego kodu, dlatego na koniec dni 3 i 4 tłumaczycie sobie nawzajem to, co powstało.
+Jedyny wspólny plik to `log_collector.py` w dniu 3. Każdy zmienia w nim tylko swoje funkcje, a importy na górze uzgadniacie. Na obronie każdy odpowiada z całego kodu, dlatego na koniec dni 3 i 4 tłumaczycie sobie nawzajem to, co powstało.
 
 ### Rytm dnia
 1. **Start:** `git switch main`, `git pull`.
@@ -48,7 +48,7 @@ git push origin dzien1-ok
 ### Sprawdzarki (folder `checks/`)
 - `_common.py`, `check_dzien1.py` … `check_dzien5.py` i `check_all.py`.
 - Tylko biblioteka standardowa (`unittest`, `urllib.request`, `re`, `pathlib`) i pakiety z `requirements.txt`. Bez pytest, requests i httpx.
-- W dniach 1–3 pisze je A, w dniach 4–5 sprawdzarkę pisze osoba, która **nie** pisała danego kodu.
+- Dni 1–2: pisze A. Dzień 3: A testy parsera Windows i UI, B testy potoku. Dzień 4: B. Dzień 5: A testy wyglądu, B testy README, loginu HTML i `requirements.txt`.
 - `check_all.py` odpala każdy plik w **osobnym procesie** (`subprocess.run([sys.executable, plik])`), bo testy używają różnych baz.
 - Testy jednostkowe z bazą ustawiają `DATABASE_URL` na `sqlite:///./checks_tmp.db` **przed** importem `app`. Na koniec wołają `engine.dispose()` i usuwają plik (bez `dispose` Windows go nie skasuje).
 - Pliki testowe Parquet zapisujecie w folderze tymczasowym, podmieniając `log_analyzer.STORAGE_DIR`.
@@ -147,38 +147,41 @@ python ..\checks\check_all.py
 
 ## Dzień 3: pobieranie logów (A), wejście B i podłączenie UI
 
-**Branche:** `dzien3/windows-4625` (A), `dzien3/potok-etl` (A), `dzien3/frontend-iocs` (B), `dzien3/frontend-telemetria` (B)
+**Branche:** `dzien3/logi-linux` (A), `dzien3/potok-etl` (A), `dzien3/windows-4625` (B), `dzien3/frontend-iocs` (B), `dzien3/checks` (A i B)
 
 ### Osoba A, po kolei
 1. `build_linux_journalctl_args`:
    - `-t sshd -t sshd-session -t sudo`, `-o json`, `--no-pager`
    - nie łącz `-u ssh` z `-t sudo`, bo to warunek „i” i zgubi wpisy
    - czas w `--since` podaj jawnie w UTC
-2. `build_windows_4625_ps_query`: `FilterHashtable`, pola z XML `EventData` (baza: twój lab6 zad6), czas w UTC, `ConvertTo-Json`. W `try/catch` odróżnij **brak zdarzeń** (pusty wynik) od **braku uprawnień** (błąd).
-3. `parse_windows_json_output`: pusty wynik, pojedynczy obiekt i lista; adres `-` to `LOCAL_CONSOLE`. **PR.**
-4. `collect_host_logs`:
+2. `collect_host_logs`:
+   - dla Windows wywołuje funkcje B; do ich zmergowania testuj na Linuksie
    - przy SSH `shlex.join(args)` i sprawdzenie `is_connected` jak w dniu 2
    - brak uprawnień to `RuntimeError`, a nie ciche 0 zdarzeń
-   - na końcu odrzuć rekordy z `timestamp <= last_fetch`, bo filtr czasu w dzienniku może być mniej dokładny
-5. `POST /api/hosts/{host_id}/logs`, kroki 1–3:
+   - na końcu odrzuć rekordy z `timestamp <= last_fetch`, bo filtr czasu w dzienniku może być mniej dokładny. **PR.**
+3. `POST /api/hosts/{host_id}/logs`, kroki 1–3:
    - odczytaj lub utwórz `LogSource`
    - **SQLite oddaje daty bez strefy**, więc do `last_fetch` dopisz UTC przez `replace(tzinfo=timezone.utc)`
    - błędy kolektora zamień na `502`/`503`
    - przy co najmniej 1 rekordzie kolejność: plik Parquet, wpis `LogArchive`, `last_fetch`
    - na razie `alerts_created = 0`. **PR.**
+4. Testy parsera Windows i UI w `check_dzien3.py`.
+5. Po merge'u kodu B sprawdź całość na obu maszynach.
 
 > Jeśli zamiast Linuxa używacie macOS, dochodzi `build_macos_log_args`.
 
 ### Osoba B, po kolei
 1. Sklonuj repo i uruchom projekt u siebie (jak A w dniu 1, punkty 2–3). VM postaw najpóźniej do końca dnia 4. Do pracy nad UI wystarczy host `LOCAL`.
 2. Przeczytaj specyfikację i kod z dni 1–2. Zapisz pytania do A.
-3. `index.html`: meta-tag CSP **skopiowany ze specyfikacji**. Wersja z wykładu 8 zablokuje połączenie z portem 8000.
-4. `api.js`: `iocsApi.getAll`, `create`, `update`, `remove`.
-5. `app.js`: ukrycie `#navConfig` dla roli innej niż `ADMIN` i `renderIocsAdminTable` (tylko `createEl`, usuwanie przez `<dialog>`). **PR.**
-6. `logsApi.getTelemetry` i `handleFetchTelemetry`. **PR.**
+3. `build_windows_4625_ps_query`: `FilterHashtable`, pola z XML `EventData` (baza: lab6 zad6 od A), czas w UTC, `ConvertTo-Json`. W `try/catch` odróżnij **brak zdarzeń** (pusty wynik) od **braku uprawnień** (błąd).
+4. `parse_windows_json_output`: pusty wynik, pojedynczy obiekt i lista; adres `-` to `LOCAL_CONSOLE`. **PR jak najszybciej, bo A czeka z potokiem dla Windows.**
+5. `index.html`: meta-tag CSP **skopiowany ze specyfikacji**. Wersja z wykładu 8 zablokuje połączenie z portem 8000.
+6. `api.js`: `iocsApi.getAll`, `create`, `update`, `remove`.
+7. `app.js`: ukrycie `#navConfig` dla roli innej niż `ADMIN` i `renderIocsAdminTable` (tylko `createEl`, usuwanie przez `<dialog>`). **PR.**
+8. Testy potoku w `check_dzien3.py`.
 
 ### Na koniec dnia razem
-A tłumaczy B backend z dni 1–2, B pokazuje A zmiany w UI.
+A tłumaczy B backend z dni 1–2, B tłumaczy A parser Windows i pokazuje zmiany w UI.
 
 ### Weryfikacja dnia 3 (A i B)
 
@@ -205,14 +208,13 @@ powershell -ExecutionPolicy Bypass -File ..\tools\trigger_win_events.ps1 -Count 
 **Ręczna, UI:**
 - [ ] `analyst` nie widzi zakładki Konfiguracja
 - [ ] `admin` dodaje, zmienia i usuwa IP, konsola DevTools bez błędów
-- [ ] „Odśwież metryki” działa dla obu maszyn, a przy wyłączonej VM widać czytelny błąd
 - [ ] `check_all.py` przeszedł → tag `dzien3-ok`
 
 ---
 
 ## Dzień 4: wykrywanie ataków (A) i tabela alertów (B)
 
-**Branche:** `dzien4/korelacja` (A), `dzien4/alerts-endpoint` (A), `dzien4/ui-alerty` (B), `dzien4/checks` (B)
+**Branche:** `dzien4/korelacja` (A), `dzien4/alerts-endpoint` (A), `dzien4/ui-metryki` (B), `dzien4/ui-alerty` (B), `dzien4/checks` (B)
 
 ### Do ustalenia przed dniem 4
 Przy nieistniejącym koncie `sshd` zwykle zapisuje dwa wpisy na jedną próbę: `Invalid user` i `Failed password`. Specyfikacja nie mówi, jak to liczyć. **Zapytajcie prowadzącego.** Do czasu odpowiedzi: gdy dla tego samego IP i konta są wpisy `FAILED_LOGIN`, nie doliczajcie `INVALID_USER` do progów. `SUDO_USAGE` nigdy nie liczy się jako próba logowania.
@@ -229,10 +231,11 @@ Przy nieistniejącym koncie `sshd` zwykle zapisuje dwa wpisy na jedną próbę: 
 
 ### Osoba B, po kolei
 1. `checks/check_dzien4.py`, od razu ze specyfikacji. A testuje nią korelację. **PR.**
-2. `logsApi.fetchHostLogs` i `logsApi.getAlerts`.
-3. `handleCollectLogs`, `renderAlertsTable` (**najpierw** liczniki KPI, potem wiersze), `openRawLogModal` przez `textContent`.
-4. `clearSensitiveDOM`: wszystkie 4 kontenery i 3 liczniki. **PR.**
-5. Dokończ VM, jeśli jeszcze jej nie masz.
+2. `logsApi.getTelemetry` i `handleFetchTelemetry`. **PR.**
+3. `logsApi.fetchHostLogs` i `logsApi.getAlerts`.
+4. `handleCollectLogs`, `renderAlertsTable` (**najpierw** liczniki KPI, potem wiersze), `openRawLogModal` przez `textContent`.
+5. `clearSensitiveDOM`: wszystkie 4 kontenery i 3 liczniki. **PR.**
+6. Dokończ VM, jeśli jeszcze jej nie masz.
 
 ### Na koniec dnia razem
 A tłumaczy B kolektor i korelację, B tłumaczy A tabelę alertów i okno logu.
@@ -266,6 +269,7 @@ powershell -ExecutionPolicy Bypass -File ..\tools\trigger_win_events.ps1 -Count 
 
 - [ ] wszystkie trzy reguły zadziałały i widać je w tabeli
 - [ ] „Pokaż log” otwiera oryginalny wpis, filtry zmieniają tabelę i KPI
+- [ ] „Odśwież metryki” działa dla obu maszyn, a przy wyłączonej VM widać czytelny błąd
 - [ ] po testach zdjęty ban z `192.168.56.1`, inaczej zafałszuje kolejne próby
 - [ ] `check_all.py` przeszedł u obu → tag `dzien4-ok`
 
@@ -273,24 +277,25 @@ powershell -ExecutionPolicy Bypass -File ..\tools\trigger_win_events.ps1 -Count 
 
 ## Dzień 5: wygląd, dokumentacja, oddanie
 
-**Branche:** `dzien5/readme` (A), `dzien5/checks` (A), `dzien5/motyw-style` (B), `dzien5/poprawki` (obaj)
+**Branche:** `dzien5/readme` (A i B), `dzien5/checks` (A i B), `dzien5/motyw-style` (B), `dzien5/poprawki` (obaj)
 
 **Do południa kończycie nowy kod. Potem tylko poprawki, README i obrona.**
 
 ### Osoba A, po kolei
-1. `checks/check_dzien5.py`.
-2. `README.md`: 7 sekcji z punktu 5.2 specyfikacji. **PR.**
+1. `check_dzien5.py`: testy `style.css` i `index.html`.
+2. `README.md` (sekcje z punktu 5.2 specyfikacji): opis i stos, REST API, reguły SOC i bezpieczeństwo. **PR.**
 3. Przegląd backendu: brak tracebacków, brak sekretów w kodzie.
 
 ### Osoba B, po kolei
 1. `initThemeToggle` z zapisem w `localStorage`.
 2. `style.css`: `:root` i `body.dark` z `--bg`, `--card-bg`, `--text`, `--muted`, `--primary`, `--border`, `--radius`; do tego `:focus-visible`, karty, formularze, nawigacja, stopka. Bez `style="..."`. **PR.**
-3. Review README: czy opis uruchomienia i testów jest zrozumiały dla kogoś z zewnątrz.
+3. `README.md`, po merge'u części A: środowisko, instalacja i uruchomienie, testy, autorzy. **PR.**
+4. `check_dzien5.py`: testy README, loginu HTML i `requirements.txt`.
 
 ### Potem razem
-1. Świeży klon w nowym folderze i uruchomienie **tylko według README**. Robi to B, bo zna backend słabiej i szybciej zauważy braki w opisie.
+1. Świeży klon w nowym folderze i uruchomienie **tylko według README**. Robi to A, bo instrukcję uruchomienia pisał B.
 2. Definition of Done (sekcja 5.3), punkt po punkcie.
-3. Próba obrony: A tłumaczy frontend, B tłumaczy backend. Tłumaczycie **cudzy** kod, bo z niego też będą pytania.
+3. Próba obrony: A tłumaczy frontend, B tłumaczy backend. Tłumaczycie głównie **cudzy** kod, bo z niego też będą pytania.
 
 ### Weryfikacja dnia 5 (końcowa, A i B)
 
