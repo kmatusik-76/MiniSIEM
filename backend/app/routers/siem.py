@@ -9,9 +9,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.dependencies import get_current_user, get_db
-from app.models.siem import Host
+from app.models.siem import Host, IPRegistry, utc_now
 from app.models.user import User
-from app.schemas.siem import HostCreate, HostResponse, HostUpdate
+from app.schemas.siem import HostCreate, HostResponse, HostUpdate, IOCCreate, IOCResponse, IOCUpdate
 
 router = APIRouter(prefix="/api")
 
@@ -160,67 +160,95 @@ def delete_host(
 
 
 # =====================================================================
-# 2. TODO (Etap 1): Rejestr reputacji adresów IP (/api/iocs)
-#    Na wzór sekcji /api/hosts zabezpiecz wszystkie trasy przez Depends(get_current_user),
-#    a w POST / PUT / DELETE dodatkowo sprawdź `if current_user.role != "ADMIN":` (403 Forbidden).
-#    Po dodaniu modelu IPRegistry i schematów IOC* podepnij response_model
-#    oraz typy payload: IOCCreate / IOCUpdate.
+# 2. Rejestr reputacji adresów IP (/api/iocs)
 # =====================================================================
 
 @router.get(
     "/iocs",
+    response_model=list[IOCResponse],
     status_code=status.HTTP_200_OK,
     tags=["IP Registry (IoC)"],
     summary="Pobranie listy wpisów z rejestru adresów IP",
 )
 def list_iocs(
     db: Session = Depends(get_db),
-    # TODO (Etap 1 — RBAC): wymuś aktywną sesję przez Depends(get_current_user)
-):
-    # TODO (Etap 1): Zwróć listę wpisów rejestru IP posortowaną malejąco wg czasu ostatniej aktywności (`IOCResponse`).
-    _ = db
-    return []
+    current_user: User = Depends(get_current_user),
+) -> list[IPRegistry]:
+    stmt = select(IPRegistry).order_by(IPRegistry.last_seen.desc())
+    return list(db.scalars(stmt).all())
 
 
 @router.post(
     "/iocs",
+    response_model=IOCResponse,
     status_code=status.HTTP_201_CREATED,
     tags=["IP Registry (IoC)"],
     summary="Dodanie nowego adresu IP do rejestru (TRUSTED / BANNED / UNKNOWN)",
 )
 def create_ioc(
-    payload: dict,
+    payload: IOCCreate,
     db: Session = Depends(get_db),
-    # TODO (Etap 1 — RBAC): dodaj Depends(get_current_user) i sprawdź `if current_user.role != "ADMIN":` (403)
-):
-    # TODO (Etap 1): Zmień typ `payload` na `IOCCreate`, dodaj `response_model=IOCResponse`,
-    # sprawdź unikalność `ip_address` (400 Bad Request przy duplikacie) i zapisz rekord `IPRegistry`.
-    _ = (payload, db)
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Endpoint POST /api/iocs oczekuje na implementację w Etapie 1 (routers/siem.py).",
+    current_user: User = Depends(get_current_user),
+) -> IPRegistry:
+    if current_user.role != "ADMIN":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Brak uprawnień administratora (wymagana rola ADMIN).",
+        )
+
+    duplicate_stmt = select(IPRegistry).where(IPRegistry.ip_address == payload.ip_address)
+    if db.scalars(duplicate_stmt).first():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Podany adres IP już istnieje w rejestrze.",
+        )
+
+    ioc = IPRegistry(
+        ip_address=payload.ip_address,
+        status=payload.status,
+        notes=payload.notes,
     )
+    db.add(ioc)
+    db.commit()
+    db.refresh(ioc)
+    return ioc
 
 
 @router.put(
     "/iocs/{ioc_id}",
+    response_model=IOCResponse,
     status_code=status.HTTP_200_OK,
     tags=["IP Registry (IoC)"],
     summary="Aktualizacja statusu lub notatki dla adresu IP",
 )
 def update_ioc(
     ioc_id: int,
-    payload: dict,
+    payload: IOCUpdate,
     db: Session = Depends(get_db),
-    # TODO (Etap 1 — RBAC): dodaj Depends(get_current_user) i sprawdź `if current_user.role != "ADMIN":` (403)
-):
-    # TODO (Etap 1): Zmień typ `payload` na `IOCUpdate`, dodaj `response_model=IOCResponse`,
-    # pobierz rekord `IPRegistry` (404 jeśli brak), zaktualizuj pola oraz `last_seen` (UTC) i zapisz zmiany.
-    _ = (ioc_id, payload, db)
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Endpoint PUT /api/iocs/{ioc_id} oczekuje na implementację w Etapie 1 (routers/siem.py).",
-    )
+    current_user: User = Depends(get_current_user),
+) -> IPRegistry:
+    if current_user.role != "ADMIN":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Brak uprawnień administratora (wymagana rola ADMIN).",
+        )
+
+    ioc = db.get(IPRegistry, ioc_id)
+    if not ioc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nie znaleziono wpisu o ID={ioc_id}.",
+        )
+
+    if payload.status is not None:
+        ioc.status = payload.status
+    if "notes" in payload.model_fields_set:
+        ioc.notes = payload.notes
+    ioc.last_seen = utc_now()
+
+    db.commit()
+    db.refresh(ioc)
+    return ioc
 
 
 @router.delete(
@@ -232,15 +260,24 @@ def update_ioc(
 def delete_ioc(
     ioc_id: int,
     db: Session = Depends(get_db),
-    # TODO (Etap 1 — RBAC): dodaj Depends(get_current_user) i sprawdź `if current_user.role != "ADMIN":` (403)
+    current_user: User = Depends(get_current_user),
 ) -> Response:
-    # TODO (Etap 1): Pobierz rekord `IPRegistry` (404 jeśli brak), usuń go z bazy i zwróć 204 No Content.
-    _ = (ioc_id, db)
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Endpoint DELETE /api/iocs/{ioc_id} oczekuje na implementację w Etapie 1 (routers/siem.py).",
-    )
+    if current_user.role != "ADMIN":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Brak uprawnień administratora (wymagana rola ADMIN).",
+        )
 
+    ioc = db.get(IPRegistry, ioc_id)
+    if not ioc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nie znaleziono wpisu o ID={ioc_id}.",
+        )
+
+    db.delete(ioc)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 # =====================================================================
 # 3. TODO (Etapy 2–4): Telemetria, 6-etapowy potok ETL logów oraz odczyt alertów
@@ -256,7 +293,7 @@ def delete_ioc(
 def get_host_telemetry(
     host_id: int,
     db: Session = Depends(get_db),
-    # TODO (Etap 1/2 — RBAC): wymuś aktywną sesję przez Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     """
     TODO (Etap 2):
@@ -279,7 +316,7 @@ def get_host_telemetry(
 def collect_and_analyze_logs(
     host_id: int,
     db: Session = Depends(get_db),
-    # TODO (Etap 1/3 — RBAC): wymuś aktywną sesję przez Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     """
     TODO (Etap 3 i Etap 4 — Orkiestracja 6-etapowego potoku ETL i korelacji SOC):
@@ -312,7 +349,7 @@ def list_alerts(
     severity: str | None = Query(default=None, description="Filtr poziomu: INFO, WARNING lub CRITICAL"),
     host_id: int | None = Query(default=None, description="Filtr identyfikatora maszyny"),
     db: Session = Depends(get_db),
-    # TODO (Etap 1/4 — RBAC): wymuś aktywną sesję przez Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     """
     TODO (Etap 4):
