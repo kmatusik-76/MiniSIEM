@@ -11,7 +11,16 @@ from sqlalchemy.orm import Session
 from app.dependencies import get_current_user, get_db
 from app.models.siem import Host, IPRegistry, utc_now
 from app.models.user import User
-from app.schemas.siem import HostCreate, HostResponse, HostUpdate, IOCCreate, IOCResponse, IOCUpdate
+from app.schemas.siem import (
+    HostCreate,
+    HostResponse,
+    HostUpdate,
+    IOCCreate,
+    IOCResponse,
+    IOCUpdate,
+    TelemetryResponse,
+)
+from app.services.log_collector import LogCollector
 
 router = APIRouter(prefix="/api")
 
@@ -286,6 +295,7 @@ def delete_ioc(
 
 @router.get(
     "/hosts/{host_id}/telemetry",
+    response_model=TelemetryResponse,
     status_code=status.HTTP_200_OK,
     tags=["Telemetry, Logs & Alerts"],
     summary="Pobranie bieżących metryk zasobów maszyny (CPU, RAM, Dysk, Uptime)",
@@ -294,18 +304,26 @@ def get_host_telemetry(
     host_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-):
-    """
-    TODO (Etap 2):
-    Pobierz bieżącą telemetrię wskazanej maszyny i zwróć `TelemetryResponse`
-    zgodnie z kontraktem w `miniSIEM_specyfikacja.md` (Sekcja 3.4 i Etap 2).
-    """
-    _ = (host_id, db)
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Endpoint telemetrii oczekuje na implementację w Etapie 2 (routers/siem.py).",
-    )
+) -> dict:
+    host = db.get(Host, host_id)
+    if not host:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nie znaleziono maszyny o ID={host_id}.",
+        )
 
+    try:
+        return LogCollector.collect_host_telemetry(host)
+    except (ConnectionError, TimeoutError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Maszyna {host.hostname} jest niedostępna: {exc}",
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Nie udało się odczytać metryk z {host.hostname}: {exc}",
+        ) from exc
 
 @router.post(
     "/hosts/{host_id}/logs",

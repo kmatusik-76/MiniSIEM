@@ -5,8 +5,10 @@ Szczegółowe kontrakty metod, formaty zapytań systemowych oraz struktura zwrac
 znajdują się w dokumencie `miniSIEM_specyfikacja.md` (Sekcja 3.3 oraz Etapy 2–3).
 """
 import json
+import os
 import re
 import subprocess
+import time
 from datetime import datetime, timezone  # noqa: F401
 
 import psutil  # noqa: F401
@@ -27,9 +29,15 @@ from app.services.remote_client import RemoteClient
 class LogCollector:
     """Obsługuje bezpieczne komendy lokalne, odczyt telemetrii (LOCAL/SSH) oraz pobieranie i normalizację logów."""
 
-    # TODO (Etap 3): Zdefiniuj skompilowane wyrażenia regularne dla komunikatów SSH oraz sudo
-    # zgodnie z wymaganiami w `miniSIEM_specyfikacja.md` (Sekcja 3.3 i Etap 3).
-    LINUX_PATTERNS: dict[str, re.Pattern[str]] = {}
+    # Kolejność ma znaczenie: błędne hasło sudo sprawdzamy przed zwykłym COMMAND=
+    LINUX_PATTERNS: dict[str, re.Pattern[str]] = {
+        "FAILED_LOGIN": re.compile(
+            r"^Failed password for (?:invalid user )?(?P<user>.*) from (?P<ip>\S+) port \d+"
+        ),
+        "INVALID_USER": re.compile(r"^Invalid user (?P<user>.*) from (?P<ip>\S+)"),
+        "SUDO_FAILURE": re.compile(r"^pam_unix\(sudo.*authentication failure;.*\suser=(?P<user>\S+)"),
+        "SUDO_COMMAND": re.compile(r"^\s*(?P<user>\S+) : .*COMMAND=(?P<command>.*)"),
+    }
 
     # =========================================================================
     # ETAP 2: BEZPIECZNE URUCHAMIANIE PROCESÓW LOKALNYCH I TELEMETRIA (LOCAL/SSH)
@@ -37,35 +45,133 @@ class LogCollector:
 
     @staticmethod
     def run_local_command(args: list[str], timeout: int = 15) -> tuple[str, str]:
-        """
-        TODO (Etap 2 — OWASP A05:2025):
-        Uruchamia proces lokalny bez udziału powłoki systemowej z limitem czasu `timeout`.
-        Zwraca krotkę `(stdout, stderr)` z oczyszczonymi białymi znakami na końcach
-        (również w przypadku błędów uruchomienia lub przekroczenia limitu czasu).
-        """
-        _ = (args, timeout, subprocess)
-        return "", "TODO (Etap 2): Zaimplementuj LogCollector.run_local_command."
+        """Uruchamia proces lokalny bez powłoki systemowej i zwraca krotkę `(stdout, stderr)`."""
+        try:
+            result = subprocess.run(
+                args,
+                shell=False,
+                capture_output=True,
+                timeout=timeout,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except subprocess.TimeoutExpired:
+            return "", f"Przekroczono limit czasu ({timeout} s): {args[0]}"
+        except OSError as exc:
+            return "", f"Nie udało się uruchomić polecenia {args[0]}: {exc}"
+
+        stdout = result.stdout.strip()
+        stderr = result.stderr.strip()
+        if result.returncode != 0 and not stderr:
+            stderr = f"Polecenie {args[0]} zakończyło się kodem {result.returncode}."
+        return stdout, stderr
 
     @staticmethod
     def run_local_powershell(ps_script: str, timeout: int = 15) -> tuple[str, str]:
-        """
-        TODO (Etap 2):
-        Uruchamia jednoliniowy skrypt PowerShell na lokalnym hoście Windows w trybie
-        nieinteraktywnym z wymuszonym kodowaniem wyjścia UTF-8 (zob. Sekcja 3.3 specyfikacji).
-        """
-        _ = (ps_script, timeout)
-        return "", "TODO (Etap 2): Zaimplementuj LogCollector.run_local_powershell."
+        """Uruchamia skrypt PowerShell na lokalnym Windowsie z wyjściem w UTF-8."""
+        full_script = (
+            "$ProgressPreference = 'SilentlyContinue'; "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"{ps_script}"
+        )
+        return LogCollector.run_local_command(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", full_script],
+            timeout=timeout,
+        )
+
+    LINUX_TELEMETRY_COMMAND = (
+            "head -n 1 /proc/stat; sleep 1; head -n 1 /proc/stat; "
+            "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; "
+            "df -P / | tail -n 1; cat /proc/uptime"
+        )
+    
+
+    @staticmethod
+    def format_uptime(seconds: float) -> str:
+        """Zamienia liczbę sekund na czytelny tekst, np. `1 d 3 h 12 min`."""
+        minutes = int(seconds) // 60
+        days, minutes = divmod(minutes, 24 * 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{days} d {hours} h {minutes} min"
+
+    @staticmethod
+    def read_local_metrics() -> tuple[float, float, float, float]:
+        """Zwraca (CPU %, RAM %, dysk %, uptime w sekundach) maszyny lokalnej."""
+        system_disk = os.getenv("SystemDrive", "") + os.sep
+        return (
+            psutil.cpu_percent(interval=0.5),
+            psutil.virtual_memory().percent,
+            psutil.disk_usage(system_disk).percent,
+            time.time() - psutil.boot_time(),
+        )
+
+    @staticmethod
+    def parse_linux_metrics(output: str) -> tuple[float, float, float, float]:
+        """Zamienia wynik `LINUX_TELEMETRY_COMMAND` na te same cztery wartości."""
+        cpu_first, cpu_second, mem_total, mem_available, disk, uptime = output.splitlines()
+
+        first = [int(value) for value in cpu_first.split()[1:9]]
+        second = [int(value) for value in cpu_second.split()[1:9]]
+        total = sum(second) - sum(first)
+        idle = (second[3] + second[4]) - (first[3] + first[4])  # idle + iowait
+        cpu = 100 * (total - idle) / total if total > 0 else 0.0
+
+        ram = 100 * (1 - int(mem_available.split()[1]) / int(mem_total.split()[1]))
+        disk_used = float(disk.split()[4].rstrip("%"))
+        return cpu, ram, disk_used, float(uptime.split()[0])
+
+    @staticmethod
+    def read_ssh_metrics(host: Host) -> tuple[float, float, float, float]:
+        """Odczytuje metryki maszyny Linux przez SSH."""
+        if host.os_type != "LINUX":
+            raise RuntimeError(f"Telemetria przez SSH nie obsługuje systemu {host.os_type}.")
+
+        with RemoteClient(
+            host=host.ip_address,
+            user=host.ssh_user or SSH_DEFAULT_USER,
+            port=host.ssh_port,
+            password=SSH_PASSWORD,
+            key_file=SSH_KEY_FILE,
+            timeout=SSH_TIMEOUT,
+        ) as ssh:
+            if not ssh.is_connected:
+                raise ConnectionError(ssh.last_error)
+            stdout, stderr = ssh.run(LogCollector.LINUX_TELEMETRY_COMMAND)
+
+        if stdout is None:
+            raise RuntimeError(stderr)
+        try:
+            return LogCollector.parse_linux_metrics(stdout)
+        except (ValueError, IndexError) as exc:
+            raise RuntimeError("Maszyna zwróciła niezrozumiałe dane telemetrii.") from exc
 
     @staticmethod
     def collect_host_telemetry(host: Host) -> dict:
-        """
-        TODO (Etap 2):
-        Pobiera metryki zasobów maszyny `host` kanałem `LOCAL` lub `SSH`, wyznacza status
-        względem progów `TELEMETRY_WARN_*` i zwraca słownik zgodny z `TelemetryResponse`.
-        W razie błędu komunikacji SSH zgłasza `ConnectionError` lub `RuntimeError`.
-        """
-        _ = host
-        raise NotImplementedError("TODO (Etap 2): Zaimplementuj LogCollector.collect_host_telemetry.")
+        """Pobiera metryki maszyny i zwraca słownik zgodny z `TelemetryResponse`."""
+        if not host.is_active:
+            cpu, ram, disk = 0.0, 0.0, 0.0
+            uptime, status = "--", "OFFLINE"
+        else:
+            if host.connection_mode == "SSH":
+                cpu, ram, disk, seconds = LogCollector.read_ssh_metrics(host)
+            else:
+                cpu, ram, disk, seconds = LogCollector.read_local_metrics()
+            uptime = LogCollector.format_uptime(seconds)
+            too_high = cpu > TELEMETRY_WARN_CPU or ram > TELEMETRY_WARN_RAM or disk > TELEMETRY_WARN_DISK
+            status = "WARNING" if too_high else "OK"
+
+        return {
+            "host_id": host.id,
+            "hostname": host.hostname,
+            "os_type": host.os_type,
+            "connection_mode": host.connection_mode,
+            "cpu_percent": round(cpu, 1),
+            "ram_percent": round(ram, 1),
+            "disk_percent": round(disk, 1),
+            "uptime": uptime,
+            "status": status,
+            "checked_at": datetime.now(timezone.utc),
+        }
 
     # =========================================================================
     # ETAP 3: BUDOWANIE ZAPYTAŃ DO DZIENNIKÓW SYSTEMOWYCH
@@ -109,14 +215,37 @@ class LogCollector:
 
     @staticmethod
     def parse_ssh_message(message: str, timestamp: datetime, raw_entry: str | None = None) -> dict | None:
-        """
-        TODO (Etap 3):
-        Rozpoznaje incydent uwierzytelnienia SSH / sudo na podstawie `LINUX_PATTERNS`
-        i zwraca znormalizowany słownik 6 pól (Sekcja 3.3 specyfikacji) lub `None`.
-        """
-        _ = (message, timestamp, raw_entry)
-        return None
+        """Zamienia komunikat SSH / sudo na słownik 6 pól albo zwraca `None` dla innych wpisów."""
+        for name, pattern in LogCollector.LINUX_PATTERNS.items():
+            match = pattern.search(message)
+            if match:
+                break
+        else:
+            return None
 
+        user = match["user"].strip() or "(pusty)"
+        if name == "FAILED_LOGIN":
+            alert_type, source_ip = "FAILED_LOGIN", match["ip"]
+            summary = f"Nieudane logowanie SSH na konto {user} z adresu {source_ip}"
+        elif name == "INVALID_USER":
+            alert_type, source_ip = "INVALID_USER", match["ip"]
+            summary = f"Próba logowania SSH na nieistniejące konto {user} z adresu {source_ip}"
+        elif name == "SUDO_FAILURE":
+            alert_type, source_ip = "SUDO_USAGE", "LOCAL"
+            summary = f"Błędne hasło sudo użytkownika {user}"
+        else:
+            alert_type, source_ip = "SUDO_USAGE", "LOCAL"
+            summary = f"Wywołanie sudo przez {user}: {match['command']}"
+
+        return {
+            "timestamp": timestamp.astimezone(timezone.utc),
+            "source_ip": source_ip,
+            "alert_type": alert_type,
+            "target_user": user[:100],
+            "message": summary[:500],
+            "raw_log": raw_entry or message,
+        }
+    
     @staticmethod
     def parse_windows_json_output(stdout: str) -> list[dict]:
         """
