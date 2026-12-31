@@ -37,24 +37,39 @@ class LogCollector:
 
     @staticmethod
     def run_local_command(args: list[str], timeout: int = 15) -> tuple[str, str]:
-        """
-        TODO (Etap 2 — OWASP A05:2025):
-        Uruchamia proces lokalny bez udziału powłoki systemowej z limitem czasu `timeout`.
-        Zwraca krotkę `(stdout, stderr)` z oczyszczonymi białymi znakami na końcach
-        (również w przypadku błędów uruchomienia lub przekroczenia limitu czasu).
-        """
-        _ = (args, timeout, subprocess)
-        return "", "TODO (Etap 2): Zaimplementuj LogCollector.run_local_command."
+        """Uruchamia proces lokalny bez powłoki systemowej i zwraca krotkę `(stdout, stderr)`."""
+        try:
+            result = subprocess.run(
+                args,
+                shell=False,
+                capture_output=True,
+                timeout=timeout,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except subprocess.TimeoutExpired:
+            return "", f"Przekroczono limit czasu ({timeout} s): {args[0]}"
+        except OSError as exc:
+            return "", f"Nie udało się uruchomić polecenia {args[0]}: {exc}"
+
+        stdout = result.stdout.strip()
+        stderr = result.stderr.strip()
+        if result.returncode != 0 and not stderr:
+            stderr = f"Polecenie {args[0]} zakończyło się kodem {result.returncode}."
+        return stdout, stderr
 
     @staticmethod
     def run_local_powershell(ps_script: str, timeout: int = 15) -> tuple[str, str]:
-        """
-        TODO (Etap 2):
-        Uruchamia jednoliniowy skrypt PowerShell na lokalnym hoście Windows w trybie
-        nieinteraktywnym z wymuszonym kodowaniem wyjścia UTF-8 (zob. Sekcja 3.3 specyfikacji).
-        """
-        _ = (ps_script, timeout)
-        return "", "TODO (Etap 2): Zaimplementuj LogCollector.run_local_powershell."
+        """Uruchamia skrypt PowerShell na lokalnym Windowsie z wyjściem w UTF-8."""
+        full_script = (
+            "$ProgressPreference = 'SilentlyContinue'; "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"{ps_script}"
+        )
+        return LogCollector.run_local_command(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", full_script],
+            timeout=timeout,
+        )
 
     @staticmethod
     def collect_host_telemetry(host: Host) -> dict:
