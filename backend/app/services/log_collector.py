@@ -5,8 +5,10 @@ Szczegółowe kontrakty metod, formaty zapytań systemowych oraz struktura zwrac
 znajdują się w dokumencie `miniSIEM_specyfikacja.md` (Sekcja 3.3 oraz Etapy 2–3).
 """
 import json
+import os
 import re
 import subprocess
+import time
 from datetime import datetime, timezone  # noqa: F401
 
 import psutil  # noqa: F401
@@ -71,16 +73,99 @@ class LogCollector:
             timeout=timeout,
         )
 
+    LINUX_TELEMETRY_COMMAND = (
+            "head -n 1 /proc/stat; sleep 1; head -n 1 /proc/stat; "
+            "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; "
+            "df -P / | tail -n 1; cat /proc/uptime"
+        )
+    
+
+    @staticmethod
+    def format_uptime(seconds: float) -> str:
+        """Zamienia liczbę sekund na czytelny tekst, np. `1 d 3 h 12 min`."""
+        minutes = int(seconds) // 60
+        days, minutes = divmod(minutes, 24 * 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{days} d {hours} h {minutes} min"
+
+    @staticmethod
+    def read_local_metrics() -> tuple[float, float, float, float]:
+        """Zwraca (CPU %, RAM %, dysk %, uptime w sekundach) maszyny lokalnej."""
+        system_disk = os.getenv("SystemDrive", "") + os.sep
+        return (
+            psutil.cpu_percent(interval=0.5),
+            psutil.virtual_memory().percent,
+            psutil.disk_usage(system_disk).percent,
+            time.time() - psutil.boot_time(),
+        )
+
+    @staticmethod
+    def parse_linux_metrics(output: str) -> tuple[float, float, float, float]:
+        """Zamienia wynik `LINUX_TELEMETRY_COMMAND` na te same cztery wartości."""
+        cpu_first, cpu_second, mem_total, mem_available, disk, uptime = output.splitlines()
+
+        first = [int(value) for value in cpu_first.split()[1:9]]
+        second = [int(value) for value in cpu_second.split()[1:9]]
+        total = sum(second) - sum(first)
+        idle = (second[3] + second[4]) - (first[3] + first[4])  # idle + iowait
+        cpu = 100 * (total - idle) / total if total > 0 else 0.0
+
+        ram = 100 * (1 - int(mem_available.split()[1]) / int(mem_total.split()[1]))
+        disk_used = float(disk.split()[4].rstrip("%"))
+        return cpu, ram, disk_used, float(uptime.split()[0])
+
+    @staticmethod
+    def read_ssh_metrics(host: Host) -> tuple[float, float, float, float]:
+        """Odczytuje metryki maszyny Linux przez SSH."""
+        if host.os_type != "LINUX":
+            raise RuntimeError(f"Telemetria przez SSH nie obsługuje systemu {host.os_type}.")
+
+        with RemoteClient(
+            host=host.ip_address,
+            user=host.ssh_user or SSH_DEFAULT_USER,
+            port=host.ssh_port,
+            password=SSH_PASSWORD,
+            key_file=SSH_KEY_FILE,
+            timeout=SSH_TIMEOUT,
+        ) as ssh:
+            if not ssh.is_connected:
+                raise ConnectionError(ssh.last_error)
+            stdout, stderr = ssh.run(LogCollector.LINUX_TELEMETRY_COMMAND)
+
+        if stdout is None:
+            raise RuntimeError(stderr)
+        try:
+            return LogCollector.parse_linux_metrics(stdout)
+        except (ValueError, IndexError) as exc:
+            raise RuntimeError("Maszyna zwróciła niezrozumiałe dane telemetrii.") from exc
+
     @staticmethod
     def collect_host_telemetry(host: Host) -> dict:
-        """
-        TODO (Etap 2):
-        Pobiera metryki zasobów maszyny `host` kanałem `LOCAL` lub `SSH`, wyznacza status
-        względem progów `TELEMETRY_WARN_*` i zwraca słownik zgodny z `TelemetryResponse`.
-        W razie błędu komunikacji SSH zgłasza `ConnectionError` lub `RuntimeError`.
-        """
-        _ = host
-        raise NotImplementedError("TODO (Etap 2): Zaimplementuj LogCollector.collect_host_telemetry.")
+        """Pobiera metryki maszyny i zwraca słownik zgodny z `TelemetryResponse`."""
+        if not host.is_active:
+            cpu, ram, disk = 0.0, 0.0, 0.0
+            uptime, status = "--", "OFFLINE"
+        else:
+            if host.connection_mode == "SSH":
+                cpu, ram, disk, seconds = LogCollector.read_ssh_metrics(host)
+            else:
+                cpu, ram, disk, seconds = LogCollector.read_local_metrics()
+            uptime = LogCollector.format_uptime(seconds)
+            too_high = cpu > TELEMETRY_WARN_CPU or ram > TELEMETRY_WARN_RAM or disk > TELEMETRY_WARN_DISK
+            status = "WARNING" if too_high else "OK"
+
+        return {
+            "host_id": host.id,
+            "hostname": host.hostname,
+            "os_type": host.os_type,
+            "connection_mode": host.connection_mode,
+            "cpu_percent": round(cpu, 1),
+            "ram_percent": round(ram, 1),
+            "disk_percent": round(disk, 1),
+            "uptime": uptime,
+            "status": status,
+            "checked_at": datetime.now(timezone.utc),
+        }
 
     # =========================================================================
     # ETAP 3: BUDOWANIE ZAPYTAŃ DO DZIENNIKÓW SYSTEMOWYCH
