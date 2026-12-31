@@ -29,9 +29,15 @@ from app.services.remote_client import RemoteClient
 class LogCollector:
     """Obsługuje bezpieczne komendy lokalne, odczyt telemetrii (LOCAL/SSH) oraz pobieranie i normalizację logów."""
 
-    # TODO (Etap 3): Zdefiniuj skompilowane wyrażenia regularne dla komunikatów SSH oraz sudo
-    # zgodnie z wymaganiami w `miniSIEM_specyfikacja.md` (Sekcja 3.3 i Etap 3).
-    LINUX_PATTERNS: dict[str, re.Pattern[str]] = {}
+    # Kolejność ma znaczenie: błędne hasło sudo sprawdzamy przed zwykłym COMMAND=
+    LINUX_PATTERNS: dict[str, re.Pattern[str]] = {
+        "FAILED_LOGIN": re.compile(
+            r"^Failed password for (?:invalid user )?(?P<user>.*) from (?P<ip>\S+) port \d+"
+        ),
+        "INVALID_USER": re.compile(r"^Invalid user (?P<user>.*) from (?P<ip>\S+)"),
+        "SUDO_FAILURE": re.compile(r"^pam_unix\(sudo.*authentication failure;.*\suser=(?P<user>\S+)"),
+        "SUDO_COMMAND": re.compile(r"^\s*(?P<user>\S+) : .*COMMAND=(?P<command>.*)"),
+    }
 
     # =========================================================================
     # ETAP 2: BEZPIECZNE URUCHAMIANIE PROCESÓW LOKALNYCH I TELEMETRIA (LOCAL/SSH)
@@ -209,14 +215,37 @@ class LogCollector:
 
     @staticmethod
     def parse_ssh_message(message: str, timestamp: datetime, raw_entry: str | None = None) -> dict | None:
-        """
-        TODO (Etap 3):
-        Rozpoznaje incydent uwierzytelnienia SSH / sudo na podstawie `LINUX_PATTERNS`
-        i zwraca znormalizowany słownik 6 pól (Sekcja 3.3 specyfikacji) lub `None`.
-        """
-        _ = (message, timestamp, raw_entry)
-        return None
+        """Zamienia komunikat SSH / sudo na słownik 6 pól albo zwraca `None` dla innych wpisów."""
+        for name, pattern in LogCollector.LINUX_PATTERNS.items():
+            match = pattern.search(message)
+            if match:
+                break
+        else:
+            return None
 
+        user = match["user"].strip() or "(pusty)"
+        if name == "FAILED_LOGIN":
+            alert_type, source_ip = "FAILED_LOGIN", match["ip"]
+            summary = f"Nieudane logowanie SSH na konto {user} z adresu {source_ip}"
+        elif name == "INVALID_USER":
+            alert_type, source_ip = "INVALID_USER", match["ip"]
+            summary = f"Próba logowania SSH na nieistniejące konto {user} z adresu {source_ip}"
+        elif name == "SUDO_FAILURE":
+            alert_type, source_ip = "SUDO_USAGE", "LOCAL"
+            summary = f"Błędne hasło sudo użytkownika {user}"
+        else:
+            alert_type, source_ip = "SUDO_USAGE", "LOCAL"
+            summary = f"Wywołanie sudo przez {user}: {match['command']}"
+
+        return {
+            "timestamp": timestamp.astimezone(timezone.utc),
+            "source_ip": source_ip,
+            "alert_type": alert_type,
+            "target_user": user[:100],
+            "message": summary[:500],
+            "raw_log": raw_entry or message,
+        }
+    
     @staticmethod
     def parse_windows_json_output(stdout: str) -> list[dict]:
         """
