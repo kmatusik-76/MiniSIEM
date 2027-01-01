@@ -7,9 +7,10 @@ znajdują się w dokumencie `miniSIEM_specyfikacja.md` (Sekcja 3.3 oraz Etapy 2�
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
-from datetime import datetime, timezone  # noqa: F401
+from datetime import datetime, timedelta, timezone
 
 import psutil  # noqa: F401
 
@@ -190,13 +191,18 @@ class LogCollector:
 
     @staticmethod
     def build_linux_journalctl_args(last_fetch: datetime | None = None, use_sudo: bool = False) -> list[str]:
-        """
-        TODO (Etap 3):
-        Zwraca listę argumentów wywołania `journalctl` dla usług SSH w formacie JSON Lines
-        z filtrem czasu od `last_fetch` (UTC) zgodnie z kontraktem w Sekcji 3.3 specyfikacji.
-        """
-        _ = (last_fetch, use_sudo)
-        raise NotImplementedError("TODO (Etap 3): Zaimplementuj LogCollector.build_linux_journalctl_args.")
+        """Zwraca argumenty `journalctl` dla SSH i sudo od `last_fetch` (domyślnie ostatnie 24 godziny)."""
+        since = last_fetch or datetime.now(timezone.utc) - timedelta(hours=24)
+        args = [
+            "journalctl",
+            "-t", "sshd",
+            "-t", "sshd-session",
+            "-t", "sudo",
+            "-o", "json",
+            "--no-pager",
+            "--since", since.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        ]
+        return ["sudo", "-n", *args] if use_sudo else args
 
     @staticmethod
     def build_macos_log_args(last_fetch: datetime | None = None) -> list[str]:
@@ -259,18 +265,73 @@ class LogCollector:
         return []
 
     @staticmethod
+    def parse_linux_json_output(stdout: str) -> list[dict]:
+        """Zamienia wynik `journalctl -o json` (jeden JSON w wierszu) na listę słowników 6 pól."""
+        records = []
+        for line in stdout.splitlines():
+            try:
+                entry = json.loads(line)
+                timestamp = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1_000_000, timezone.utc)
+                message = entry["MESSAGE"]
+            except (ValueError, KeyError, TypeError):
+                continue  # np. wiersz "-- No entries --"
+
+            if isinstance(message, list):  # journald zapisuje tak tekst z nietypowymi bajtami
+                message = bytes(message).decode("utf-8", errors="replace")
+            if not isinstance(message, str):
+                continue
+
+            record = LogCollector.parse_ssh_message(message, timestamp, line)
+            if record:
+                records.append(record)
+        return records
+
+    @staticmethod
     def collect_host_logs(
         host: Host,
         last_fetch: datetime | None = None,
         ssh_client: RemoteClient | None = None,
     ) -> list[dict]:
-        """
-        TODO (Etap 3):
-        Pobiera przyrostowo zdarzenia bezpieczeństwa z maszyny `host` (`LOCAL` lub `SSH`,
-        odpowiednio dla `WINDOWS`, `LINUX`, `MACOS`) od czasu `last_fetch` i zwraca
-        znormalizowaną listę słowników zgodną z Sekcją 3.3 specyfikacji.
-        Wskazówka: przy wywołaniu zdalnym `RemoteClient.run(...)` łącz listę argumentów
-        za pomocą `shlex.join(args)`, aby bezpiecznie zachować argumenty ze spacjami.
-        """
-        _ = (host, last_fetch, ssh_client)
-        return []
+        """Pobiera zdarzenia bezpieczeństwa nowsze niż `last_fetch` i zwraca listę słowników 6 pól."""
+        remote = host.connection_mode == "SSH"
+
+        if remote and ssh_client is None:
+            with RemoteClient(
+                host=host.ip_address,
+                user=host.ssh_user or SSH_DEFAULT_USER,
+                port=host.ssh_port,
+                password=SSH_PASSWORD,
+                key_file=SSH_KEY_FILE,
+                timeout=SSH_TIMEOUT,
+            ) as ssh:
+                return LogCollector.collect_host_logs(host, last_fetch, ssh)
+
+        if remote and not ssh_client.is_connected:
+            raise ConnectionError(ssh_client.last_error)
+
+        if host.os_type == "LINUX":
+            args = LogCollector.build_linux_journalctl_args(last_fetch)
+            if remote:
+                stdout, stderr = ssh_client.run(shlex.join(args))
+            else:
+                stdout, stderr = LogCollector.run_local_command(args, timeout=30)
+            parse = LogCollector.parse_linux_json_output
+        elif host.os_type == "WINDOWS":
+            query = LogCollector.build_windows_4625_ps_query(last_fetch)
+            if remote:
+                stdout, stderr = ssh_client.run_ps(query)
+            else:
+                stdout, stderr = LogCollector.run_local_powershell(query, timeout=30)
+            parse = LogCollector.parse_windows_json_output
+        else:
+            raise RuntimeError(f"Pobieranie logów nie obsługuje systemu {host.os_type}.")
+
+        if stdout is None:
+            raise RuntimeError(stderr)
+        records = parse(stdout)
+        if not records and stderr:  
+            raise RuntimeError(stderr)
+
+        if last_fetch is not None:
+            records = [record for record in records if record["timestamp"] > last_fetch]
+        return sorted(records, key=lambda record: record["timestamp"])
