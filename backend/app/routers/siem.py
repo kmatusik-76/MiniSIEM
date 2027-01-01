@@ -5,11 +5,12 @@ Kontrakty tras, schematów wejścia/wyjścia, kodów HTTP oraz autoryzacji znajd
 w dokumencie `miniSIEM_specyfikacja.md` (Sekcja 3.4 oraz Etapy 1–4).
 """
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from datetime import timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.dependencies import get_current_user, get_db
-from app.models.siem import Host, IPRegistry, utc_now
+from app.models.siem import Host, IPRegistry, LogArchive, LogSource, utc_now
 from app.models.user import User
 from app.schemas.siem import (
     HostCreate,
@@ -19,7 +20,9 @@ from app.schemas.siem import (
     IOCResponse,
     IOCUpdate,
     TelemetryResponse,
+    LogFetchResponse,
 )
+from app.services.log_analyzer import LogAnalyzer
 from app.services.log_collector import LogCollector
 
 router = APIRouter(prefix="/api")
@@ -327,6 +330,7 @@ def get_host_telemetry(
 
 @router.post(
     "/hosts/{host_id}/logs",
+    response_model=LogFetchResponse,
     status_code=status.HTTP_200_OK,
     tags=["Telemetry, Logs & Alerts"],
     summary="Uruchomienie przyrostowego pobrania logów, archiwizacji Parquet i korelacji pandas",
@@ -335,27 +339,56 @@ def collect_and_analyze_logs(
     host_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-):
-    """
-    TODO (Etap 3 i Etap 4 — Orkiestracja 6-etapowego potoku ETL i korelacji SOC):
-    Po dodaniu schematu podepnij `response_model=LogFetchResponse` i zrealizuj kolejno:
-      - Krok 1 (Etap 3): pobierz `Host` (404 jeśli brak) oraz odczytaj lub utwórz rekord `LogSource` (znacznik ostatniego odczytu `last_fetch`).
-      - Krok 2 (Etap 3): wywołaj `LogCollector.collect_host_logs(host, last_fetch, ssh_client)`
-                         (błędy SSH przechwytuj w `try ... except` -> HTTP 502/503).
-      - Krok 3 (Etap 3): jeśli pobrano >= 1 rekord, najpierw zapisz archiwum przez
-                         `LogAnalyzer.save_logs_to_parquet(records, host.id)`, dodaj wpis `LogArchive`
-                         i zaktualizuj `LogSource.last_fetch` na bieżący czas UTC.
-      - Kroki 4–5 (Etap 4): wywołaj `LogAnalyzer.analyze_parquet(db, host.id, filename)`
-                            (filtracja, reputacja `IPRegistry` oraz reguły korelacji SOC w `pandas`).
-      - Krok 6 (Etap 4): zapisz wygenerowane obiekty `Alert` w bazie (`db.commit()`) i zwróć
-                         `LogFetchResponse(host_id=..., fetched_records=..., archive_file=..., alerts_created=...)`.
-    """
-    _ = (host_id, db)
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Potok pobierania i analizy logów oczekuje na implementację w Etapie 3 i 4 (routers/siem.py).",
-    )
+) -> LogFetchResponse:
+    # Krok 1: maszyna i znacznik ostatniego pobrania
+    host = db.get(Host, host_id)
+    if not host:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nie znaleziono maszyny o ID={host_id}.",
+        )
 
+    source = db.scalars(select(LogSource).where(LogSource.host_id == host.id)).first()
+    if not source:
+        source = LogSource(host_id=host.id)
+        db.add(source)
+
+    last_fetch = source.last_fetch
+    if last_fetch is not None:
+        last_fetch = last_fetch.replace(tzinfo=timezone.utc)  # SQLite oddaje datę bez strefy
+
+    # Krok 2: pobranie nowych zdarzeń
+    started_at = utc_now()
+    try:
+        records = LogCollector.collect_host_logs(host, last_fetch)
+    except (ConnectionError, TimeoutError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Maszyna {host.hostname} jest niedostępna: {exc}",
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Nie udało się pobrać logów z {host.hostname}: {exc}",
+        ) from exc
+
+    if not records:
+        db.commit()
+        return LogFetchResponse(host_id=host.id, fetched_records=0, archive_file=None, alerts_created=0)
+
+    # Krok 3: najpierw dowód na dysku, potem wpis w bazie i nowy znacznik czasu
+    filename, record_count = LogAnalyzer.save_logs_to_parquet(records, host.id)
+    db.add(LogArchive(host_id=host.id, filename=filename, record_count=record_count))
+    source.last_fetch = max(started_at, records[-1]["timestamp"])
+    db.commit()
+
+    # TODO (Etap 4): kroki 4-6, czyli analiza pliku i zapis alertów
+    return LogFetchResponse(
+        host_id=host.id,
+        fetched_records=record_count,
+        archive_file=filename,
+        alerts_created=0,
+    )
 
 @router.get(
     "/alerts",
