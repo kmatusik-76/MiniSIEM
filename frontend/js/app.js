@@ -286,6 +286,23 @@ function renderHostsAdminTable(hosts) {
 // TODO (Etap 1): Tabela oraz formularz Rejestru Reputacji IP (IoC)
 // =====================================================================
 
+const IOC_STATUS_BADGE_CLASS = {
+  TRUSTED: "badge-trusted",
+  BANNED: "badge-banned",
+  UNKNOWN: "badge-unknown",
+};
+
+const IOC_STATUS_OPTIONS = ["BANNED", "TRUSTED", "UNKNOWN"];
+
+function formatTimestamp(value) {
+  if (!value) return "—";
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return String(value);
+  }
+  return parsed.toLocaleString("pl-PL");
+}
+
 function renderIocsAdminTable(iocs) {
   const tbody = document.querySelector("#iocListAdmin");
   if (!tbody) return;
@@ -307,10 +324,85 @@ function renderIocsAdminTable(iocs) {
     return;
   }
 
-  // TODO (Etap 1): Zbuduj wiersze tabeli `#iocListAdmin` wzorując się na `renderHostsAdminTable`:
-  // - wyświetl `ip_address`, odznakę `status` (`badge-trusted` / `badge-banned` / `badge-unknown`),
-  //   `notes` oraz czytelny znacznik `last_seen`,
-  // - dodaj akcje zmiany statusu (`iocsApi.update`) oraz usunięcia (`askDeleteConfirmation` + `iocsApi.remove`).
+  for (const ioc of iocs) {
+    const currentStatus = String(ioc.status || "UNKNOWN").toUpperCase();
+    const badgeClass = IOC_STATUS_BADGE_CLASS[currentStatus] || "badge-unknown";
+
+    const statusSelect = createEl("select", {
+      attrs: { "aria-label": `Status reputacji dla ${ioc.ip_address}` },
+      children: IOC_STATUS_OPTIONS.map((statusOption) =>
+        createEl("option", { text: statusOption, attrs: { value: statusOption } })
+      ),
+    });
+    statusSelect.value = IOC_STATUS_OPTIONS.includes(currentStatus) ? currentStatus : "UNKNOWN";
+
+    const deleteBtn = createEl("button", {
+      className: ["siem-btn", "siem-btn-danger"],
+      text: "Usuń",
+      attrs: { type: "button", "aria-label": `Usuń wpis ${ioc.ip_address}` },
+    });
+
+    let previousStatus = statusSelect.value;
+
+    statusSelect.addEventListener("change", async () => {
+      const nextStatus = statusSelect.value;
+      statusSelect.disabled = true;
+      deleteBtn.disabled = true;
+      showConfigStatus("");
+      try {
+        await iocsApi.update(ioc.id, { status: nextStatus });
+        previousStatus = nextStatus;
+        showConfigStatus(`Zaktualizowano status IP ${ioc.ip_address} na ${nextStatus}.`, "success");
+        await loadIocsAdmin();
+      } catch (err) {
+        statusSelect.value = previousStatus;
+        showConfigStatus(err.message, "error");
+      } finally {
+        statusSelect.disabled = false;
+        deleteBtn.disabled = false;
+      }
+    });
+
+    deleteBtn.addEventListener("click", () => {
+      askDeleteConfirmation(
+        `Czy na pewno chcesz usunąć adres IP "${ioc.ip_address}" z rejestru reputacji?`,
+        async () => {
+          statusSelect.disabled = true;
+          deleteBtn.disabled = true;
+          try {
+            await iocsApi.remove(ioc.id);
+            showConfigStatus(`Usunięto adres IP ${ioc.ip_address} z rejestru.`, "success");
+            await loadIocsAdmin();
+          } finally {
+            statusSelect.disabled = false;
+            deleteBtn.disabled = false;
+          }
+        }
+      );
+    });
+
+    const row = createEl("tr", {
+      children: [
+        createEl("td", { className: "siem-mono", text: ioc.ip_address }),
+        createEl("td", {
+          children: [
+            createEl("span", {
+              className: ["siem-badge", badgeClass],
+              text: currentStatus,
+            }),
+          ],
+        }),
+        createEl("td", { text: ioc.notes || "—" }),
+        createEl("td", { className: "siem-mono", text: formatTimestamp(ioc.last_seen) }),
+        createEl("td", {
+          children: [
+            createEl("div", { className: "siem-host-actions", children: [statusSelect, deleteBtn] }),
+          ],
+        }),
+      ],
+    });
+    tbody.appendChild(row);
+  }
 }
 
 async function loadIocsAdmin() {
@@ -549,8 +641,7 @@ export function initApp() {
   onLoginSuccess((user) => {
     guestNotice?.classList.add("hidden");
     navTabs?.classList.remove("hidden");
-    // TODO (Etap 1 — RBAC w UI): Ukryj przycisk zakładki `#navConfig`
-    // klasą `.hidden`, jeżeli `user?.role !== "ADMIN"` (i odkryj go dla roli `"ADMIN"`).
+    document.querySelector("#navConfig")?.classList.toggle("hidden", user?.role !== "ADMIN");
     setActiveView("dashboard");
     refreshAllData();
   });
