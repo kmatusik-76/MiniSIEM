@@ -181,13 +181,51 @@ class LogCollector:
     @staticmethod
     def build_windows_4625_ps_query(last_fetch: datetime | None = None, max_initial: int = 30) -> str:
         """
-        TODO (Etap 3):
-        Zwraca zapytanie PowerShell pobierające zdarzenia `Event ID 4625` z dziennika `Security`
-        (niezależnie od wersji językowej Windows) i serializujące wynik do JSON zgodnie
-        z kontraktem w `miniSIEM_specyfikacja.md` (Sekcja 3.3).
+        Zwraca jednoliniowe zapytanie PowerShell pobierające zdarzenia `Event ID 4625`
+        z dziennika `Security` (niezależnie od wersji językowej Windows) i serializujące
+        wynik do JSON zgodnie z kontraktem w `miniSIEM_specyfikacja.md` (Sekcja 3.3).
         """
-        _ = (last_fetch, max_initial)
-        raise NotImplementedError("TODO (Etap 3): Zaimplementuj LogCollector.build_windows_4625_ps_query.")
+        if last_fetch is not None:
+            since = last_fetch if last_fetch.tzinfo is not None else last_fetch.replace(tzinfo=timezone.utc)
+            since_iso = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            filter_expr = (
+                "@{ LogName = 'Security'; Id = 4625; "
+                f"StartTime = [datetimeoffset]::Parse('{since_iso}', $ci).UtcDateTime }}"
+            )
+            get_events_cmd = f"Get-WinEvent -FilterHashtable {filter_expr} -ErrorAction Stop"
+        else:
+            limit = max(1, int(max_initial))
+            filter_expr = "@{ LogName = 'Security'; Id = 4625 }"
+            get_events_cmd = f"Get-WinEvent -FilterHashtable {filter_expr} -MaxEvents {limit} -ErrorAction Stop"
+
+        return (
+            "$ProgressPreference = 'SilentlyContinue'; "
+            "$ci = [System.Globalization.CultureInfo]::InvariantCulture; "
+            f"try {{ $events = @({get_events_cmd}) }} "
+            "catch { "
+            "if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { exit 0 }; "
+            "[Console]::Error.WriteLine($_.Exception.Message); exit 1 "
+            "}; "
+            "if ($events.Count -eq 0) { exit 0 }; "
+            "$out = $events | ForEach-Object { "
+            "[xml]$xml = $_.ToXml(); "
+            "$d = @{}; "
+            "foreach ($n in $xml.Event.EventData.Data) { if ($null -ne $n.Name) { $d[$n.Name] = $n.'#text' } }; "
+            "[PSCustomObject]@{ "
+            "TimeCreated = $_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $ci); "
+            "EventId = $_.Id; "
+            "TargetUserName = $d['TargetUserName']; "
+            "TargetDomainName = $d['TargetDomainName']; "
+            "IpAddress = $d['IpAddress']; "
+            "WorkstationName = $d['WorkstationName']; "
+            "LogonType = $d['LogonType']; "
+            "Status = $d['Status']; "
+            "SubStatus = $d['SubStatus']; "
+            "FailureReason = $d['FailureReason'] "
+            "} "
+            "}; "
+            "$out | ConvertTo-Json -Compress -Depth 3"
+        )
 
     @staticmethod
     def build_linux_journalctl_args(last_fetch: datetime | None = None, use_sudo: bool = False) -> list[str]:
@@ -255,14 +293,74 @@ class LogCollector:
     @staticmethod
     def parse_windows_json_output(stdout: str) -> list[dict]:
         """
-        TODO (Etap 3):
         Przetwarza wyjście JSON z `build_windows_4625_ps_query` na listę znormalizowanych
         słowników 6 pól zgodnie z kontraktem w Sekcji 3.3 specyfikacji.
         """
         if not stdout or not stdout.strip():
             return []
-        _ = json
-        return []
+
+        try:
+            payload = json.loads(stdout)
+        except ValueError:
+            return []
+
+        if isinstance(payload, dict):
+            entries = [payload]
+        elif isinstance(payload, list):
+            entries = payload
+        else:
+            return []
+
+        records: list[dict] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+
+            raw_time = entry.get("TimeCreated")
+            if not isinstance(raw_time, str) or not raw_time.strip():
+                continue
+            iso_time = raw_time.strip()
+            if iso_time.endswith("Z"):
+                iso_time = f"{iso_time[:-1]}+00:00"
+            try:
+                timestamp = datetime.fromisoformat(iso_time)
+            except ValueError:
+                continue
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.replace(tzinfo=timezone.utc)
+            else:
+                timestamp = timestamp.astimezone(timezone.utc)
+
+            raw_ip = entry.get("IpAddress")
+            ip_text = str(raw_ip).strip() if raw_ip is not None else ""
+            source_ip = "LOCAL_CONSOLE" if not ip_text or ip_text == "-" else ip_text
+
+            raw_user = entry.get("TargetUserName")
+            user_text = str(raw_user).strip() if raw_user is not None else ""
+            target_user = (user_text or "(pusty)")[:100]
+
+            raw_logon_type = entry.get("LogonType")
+            logon_type = str(raw_logon_type).strip() if raw_logon_type is not None else ""
+            if logon_type:
+                message = (
+                    f"Nieudane logowanie Windows (4625, typ {logon_type}) "
+                    f"na konto {target_user} z adresu {source_ip}"
+                )
+            else:
+                message = f"Nieudane logowanie Windows (4625) na konto {target_user} z adresu {source_ip}"
+
+            records.append(
+                {
+                    "timestamp": timestamp,
+                    "source_ip": source_ip,
+                    "alert_type": "WIN_FAILED_LOGIN",
+                    "target_user": target_user,
+                    "message": message[:500],
+                    "raw_log": json.dumps(entry, ensure_ascii=False),
+                }
+            )
+
+        return records
 
     @staticmethod
     def parse_linux_json_output(stdout: str) -> list[dict]:
